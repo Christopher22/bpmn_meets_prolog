@@ -3,9 +3,9 @@ resolver = "3"
 members = ["crates/syntax", "crates/engine", "crates/worker", "crates/web"]
 
 [workspace.package]
-version = "0.1.4"
+version = "0.2.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.95"
 authors = ["Christopher Gundler <christopher@gundler.de>"]
 publish = false
 
@@ -13,8 +13,7 @@ publish = false
 bpmn-syntax = { path = "crates/syntax" }
 # Members opt into the Prolog machine with `features = ["machine"]`.
 bpmn-engine = { path = "crates/engine", default-features = false }
-
-scryer-prolog = { version = "0.10", default-features = false }
+scryer-prolog = { git = "https://codeberg.org/mthom/scryer-prolog.git", rev = "e42264187f3dc45006e611cee62deb00add1e921", default-features = false }
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 
@@ -35,15 +34,6 @@ unsafe_code = "deny"
 pedantic = { level = "warn", priority = -1 }
 module_name_repetitions = "allow"
 
-# Scryer Prolog 0.10 trips a debug-only UB precondition check while building a
-# machine (`Heap::clear`), and is unusably slow unoptimised anyway.
+# Scryer Prolog is unusably slow unoptimised.
 [profile.dev.package.scryer-prolog]
 opt-level = 3
-debug-assertions = false
-overflow-checks = false
-
-# No LTO for release builds: Scryer Prolog 0.10 has undefined behaviour that
-# cross-crate optimisation turns into out-of-bounds accesses on wasm32 (its own
-# `wasm-release` profile disables LTO as well).
-[profile.release]
-lto = false

@@ -6,8 +6,8 @@ use bpmn_syntax::Program;
 
 /// `catch(once(driver:render([c(Line, "clause"), ...], R)), _, R = crashed).`
 ///
-/// The query always succeeds exactly once: Scryer's library API cannot
-/// safely drop a query that ended in an exception.
+/// The query always succeeds exactly once: after a query ends in an
+/// exception, Scryer answers the next query with that exception again.
 pub(crate) fn render(program: &Program<'_>) -> String {
     let clauses = program.clauses();
     let mut query = String::with_capacity(program.source().len() + 16 * clauses.len() + 64);

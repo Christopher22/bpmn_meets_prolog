@@ -4,8 +4,6 @@
 //! the `web` target of wasm-bindgen can load. Building the engine happens once
 //! at start-up, after which the worker posts [`Response::Ready`].
 
-mod allocator;
-
 use bpmn_engine::Engine;
 use bpmn_engine::protocol::{Request, Response};
 use js_sys::Date;

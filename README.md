@@ -44,9 +44,8 @@ them.
 
 ## Develop
 
-Requirements: Rust (see `rust-toolchain.toml`), `clang` (for the wasm build of
-`ring`, a Scryer dependency) and [Trunk](https://trunkrs.dev). The dev
-container installs all three.
+Requirements: Rust (see `rust-toolchain.toml`) and
+[Trunk](https://trunkrs.dev). The dev container installs both.
 
 ```sh
 cargo test --workspace                       # native tests, incl. real Prolog
@@ -84,23 +83,6 @@ For a sub-path, add `--public-url /sub/path/`. The build is self-contained and
 works without internet access: bpmn-js 18.31.0 is vendored in
 `crates/web/vendor/bpmn-js` (with its license, which requires the bpmn.io
 watermark to stay visible).
-
-## Scryer Prolog 0.10 notes
-
-These workarounds are documented where they live in the code:
-
-- User programs are never consulted directly. The system loader aborts on the
-  first failing directive and leaves the machine unusable, so `driver.pl` reads
-  and asserts clause by clause instead. `:- use_module(bpmn).` maps to the
-  built-in copy of `bpmn.pl`.
-- Every query is wrapped in `catch/3`, because dropping a query that ended in
-  an exception panics.
-- `Heap::clear` frees a null pointer, which traps on wasm. The worker installs
-  a null-tolerant allocator (`crates/worker/src/allocator.rs`).
-- Release builds must not use LTO, which turns Scryer's undefined behaviour
-  into out-of-bounds accesses on wasm32.
-- Debug builds compile Scryer optimised and without debug assertions, because
-  a debug-only UB check aborts when a machine is built.
 
 ## License
 This project is licensed under the [MIT license](LICENSE).
