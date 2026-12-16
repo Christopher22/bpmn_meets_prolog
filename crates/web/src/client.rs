@@ -1,6 +1,8 @@
 //! Drives the Prolog worker from the page.
 //!
-//! At most one request is in flight. Submitting while the worker is busy
+//! At most one request is in flight. The worker answers each one twice: with
+//! the diagram, then with the behavioural analysis, which ends the request
+//! (the time limit covers both). Submitting while the worker is busy
 //! replaces the pending program, so a burst of edits costs one extra render
 //! at most. A worker that does not answer in time (say, user code looping
 //! forever) or that crashes is terminated and replaced by a fresh one. A
@@ -10,8 +12,8 @@
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 
-use bpmn_engine::Rendering;
 use bpmn_engine::protocol::{Request, Response};
+use bpmn_engine::{Behaviour, Rendering};
 use gloo_timers::callback::Timeout;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::Closure;
@@ -33,6 +35,14 @@ pub enum Event {
         program: String,
         /// The rendering, or why the engine could not produce one.
         result: Result<Rendering, String>,
+        /// Time spent in Prolog, in milliseconds.
+        millis: f64,
+    },
+    /// The analysis of the program just rendered finished.
+    Analysed {
+        /// The analysis, `None` if there was no model, or why the engine
+        /// could not produce one.
+        result: Result<Option<Behaviour>, String>,
         /// Time spent in Prolog, in milliseconds.
         millis: f64,
     },
@@ -194,20 +204,26 @@ fn on_message(this: &Rc<RefCell<Inner>>, event: &MessageEvent) {
             this.borrow_mut().ready = true;
             events.push(Event::Ready);
         }
+        // Answers to requests abandoned by a restart are ignored.
         Ok(Response::Rendered { id, result, millis }) => {
+            let inner = this.borrow();
+            if let Some(flight) = inner.in_flight.as_ref().filter(|flight| flight.id == id) {
+                events.push(Event::Rendered {
+                    program: flight.program.clone(),
+                    result,
+                    millis,
+                });
+            }
+        }
+        Ok(Response::Analysed { id, result, millis }) => {
             let mut inner = this.borrow_mut();
-            // Answers to requests abandoned by a restart are ignored.
             if inner
                 .in_flight
                 .as_ref()
                 .is_some_and(|flight| flight.id == id)
-                && let Some(InFlight { program, .. }) = inner.in_flight.take()
             {
-                events.push(Event::Rendered {
-                    program,
-                    result,
-                    millis,
-                });
+                inner.in_flight = None;
+                events.push(Event::Analysed { result, millis });
                 if inner.pending.is_none() {
                     events.push(Event::Ready);
                 }

@@ -8,7 +8,7 @@ use bpmn_syntax::Program;
 use scryer_prolog::{LeafAnswer, Machine, MachineBuilder, StreamConfig, Term};
 
 use self::output::Capture;
-use crate::{EngineError, Outcome, Rendering};
+use crate::{Behaviour, EngineError, Outcome, Rendering};
 
 /// The `bpmn.pl` DSL, compiled into the engine.
 pub const BPMN_LIBRARY: &str = include_str!("../../../../prolog/bpmn.pl");
@@ -73,6 +73,32 @@ impl Engine {
             }
         }
         Ok(rendering)
+    }
+
+    /// Analyses the behaviour of the model of the last [`render`](Self::render)
+    /// with the bounded token game of `bpmn_soundness/3`.
+    ///
+    /// Returns `Ok(None)` if the last program had no model to analyse, and
+    /// `Ok(Some(Err(message)))` if the analysis raised an exception. The
+    /// analysis explores a bounded number of states, so it always ends; see
+    /// [`Behaviour::truncated`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`EngineError`] only if the driver itself misbehaves.
+    pub fn analyse(&mut self) -> Result<Result<Option<Behaviour>, String>, EngineError> {
+        self.output.clear();
+        let answer = match self.run("catch(driver:analyse(A),_,A=crashed).") {
+            Some(Ok(LeafAnswer::LeafAnswer { mut bindings, .. })) => bindings.remove("A"),
+            _ => None,
+        }
+        .ok_or_else(|| EngineError::UnexpectedAnswer("analyse/1 did not bind A".to_owned()))?;
+        // Nothing the analysis might print belongs to the program's output.
+        self.output.clear();
+        if matches!(&answer, Term::Atom(name) if name == "crashed") {
+            return Err(EngineError::Crashed);
+        }
+        decode::analysis(&answer)
     }
 
     /// Runs a query that succeeds exactly once and returns its answer.

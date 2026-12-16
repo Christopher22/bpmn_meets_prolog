@@ -1,6 +1,6 @@
 //! End-to-end tests of `Engine::render` on a native Scryer machine.
 
-use bpmn_engine::{Engine, Outcome, Rendering};
+use bpmn_engine::{Behaviour, Engine, Finding, Outcome, Rendering};
 
 const PIZZA: &str = include_str!("../../../prolog/pizza.pl");
 
@@ -251,4 +251,154 @@ fn number(text: &str, name: &str) -> i64 {
     text[start..start + len]
         .parse()
         .expect("attribute is a number")
+}
+
+fn analyse(engine: &mut Engine, source: &str) -> Behaviour {
+    render(engine, source);
+    engine
+        .analyse()
+        .expect("the driver never fails")
+        .expect("the analysis does not throw")
+        .expect("the program has a model")
+}
+
+fn process(body: &str) -> String {
+    format!(":- use_module(bpmn).\nmodel(bpmn(m, [process(p, \"P\", [{body}])])).")
+}
+
+#[test]
+fn the_pizza_collaboration_is_sound() {
+    let mut engine = Engine::new();
+    let behaviour = analyse(&mut engine, &pizza_model());
+    assert!(behaviour.sound, "{behaviour:#?}");
+    assert!(!behaviour.truncated);
+    assert_eq!(behaviour.findings, []);
+}
+
+#[test]
+fn finds_deadlocks() {
+    let mut engine = Engine::new();
+    let behaviour = analyse(
+        &mut engine,
+        &process(
+            "start(s), xor(x), task(a, \"A\"), task(b, \"B\"), and(j), end(e), \
+             s => x => [a, b] => j => e",
+        ),
+    );
+    assert!(!behaviour.sound);
+    assert_eq!(
+        behaviour.findings,
+        [
+            Finding::NoProperEnd,
+            Finding::Deadlock {
+                waiting: vec!["j".to_owned()]
+            },
+            Finding::Deadlock {
+                waiting: vec!["j".to_owned()]
+            },
+        ]
+    );
+    assert_eq!(
+        behaviour.findings[1].to_string(),
+        "a run gets stuck waiting at j"
+    );
+}
+
+#[test]
+fn finds_dead_activities_and_endless_loops() {
+    let mut engine = Engine::new();
+    let behaviour = analyse(
+        &mut engine,
+        &process("start(s), task(a, \"A\"), task(z, \"Z\"), end(e), s => a => e, z => e"),
+    );
+    assert_eq!(
+        behaviour.findings,
+        [Finding::DeadActivity {
+            activity: "z".to_owned()
+        }]
+    );
+
+    let behaviour = analyse(
+        &mut engine,
+        &process(
+            "start(s), task(a, \"A\"), xor(x), task(b, \"B\"), end(e), \
+             s => a => x => [b => x, e]",
+        ),
+    );
+    assert!(behaviour.sound, "{behaviour:#?}");
+    let behaviour = analyse(
+        &mut engine,
+        &process("start(s), task(a, \"A\"), task(b, \"B\"), s => a => b => a"),
+    );
+    assert_eq!(behaviour.findings, [Finding::NoProperEnd]);
+}
+
+#[test]
+fn warns_about_a_lack_of_synchronisation() {
+    let mut engine = Engine::new();
+    let behaviour = analyse(
+        &mut engine,
+        &process(
+            "start(s), and(x), task(a, \"A\"), task(b, \"B\"), xor(j), task(c, \"C\"), end(e), \
+             s => x => [a, b] => j => c => e",
+        ),
+    );
+    // Both tokens reach the end, so the model is sound, but c runs twice.
+    assert!(behaviour.sound);
+    let warnings: Vec<_> = behaviour.warnings().cloned().collect();
+    assert_eq!(
+        warnings,
+        [
+            Finding::MultipleTokens {
+                flow: "flow_c_e".to_owned()
+            },
+            Finding::MultipleTokens {
+                flow: "flow_j_c".to_owned()
+            },
+        ]
+    );
+    assert_eq!(behaviour.errors().count(), 0);
+}
+
+#[test]
+fn analyses_ad_hoc_sub_processes() {
+    let mut engine = Engine::new();
+    let source = process(
+        "start(s), adhoc(h, \"Examine\", [task(x, \"X\"), task(y, \"Y\")], [completion(all)]), \
+         end(e), s => h => e",
+    );
+    let rendering = render(&mut engine, &source);
+    let Outcome::Rendered { xml, problems } = rendering.outcome else {
+        panic!("unexpected outcome: {:?}", rendering.outcome);
+    };
+    assert_eq!(problems, []);
+    assert!(xml.contains("<bpmn:adHocSubProcess id=\"h\" name=\"Examine\" ordering=\"Parallel\""));
+    let behaviour = analyse(&mut engine, &source);
+    assert!(behaviour.sound, "{behaviour:#?}");
+}
+
+#[test]
+fn has_nothing_to_analyse_without_a_model() {
+    let mut engine = Engine::new();
+    render(&mut engine, PIZZA);
+    assert_eq!(engine.analyse().unwrap(), Ok(None));
+}
+
+#[test]
+fn stops_at_the_state_limit_without_false_alarms() {
+    let mut engine = Engine::new();
+    // Twelve parallel branches have 2^12 interleavings, more than explored.
+    let tasks: Vec<String> = (0..12).map(|i| format!("t{i}")).collect();
+    let declared: Vec<String> = tasks.iter().map(|t| format!("task({t}, \"T\")")).collect();
+    let behaviour = analyse(
+        &mut engine,
+        &process(&format!(
+            "start(s), and(x), and(j), end(e), {}, s => x => [{}] => j => e",
+            declared.join(", "),
+            tasks.join(", ")
+        )),
+    );
+    assert!(behaviour.truncated);
+    assert!(!behaviour.sound);
+    assert_eq!(behaviour.findings, []);
 }

@@ -226,7 +226,7 @@ dependencies = [
 
 [[package]]
 name = "bpmn-engine"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bpmn-syntax",
  "scryer-prolog",
@@ -237,11 +237,11 @@ dependencies = [
 
 [[package]]
 name = "bpmn-syntax"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "bpmn-web"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bpmn-engine",
  "bpmn-syntax",
@@ -256,7 +256,7 @@ dependencies = [
 
 [[package]]
 name = "bpmn-worker"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bpmn-engine",
  "bpmn-syntax",

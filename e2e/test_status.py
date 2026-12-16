@@ -3,10 +3,11 @@
 import re
 
 import pytest
-from helpers import ENDLESS, PROBLEMS, PROCESS, App
+from helpers import DEADLOCK, ENDLESS, PROBLEMS, PROCESS, App
 from playwright.sync_api import Page, expect
 
 PROBLEM_MARKER = re.compile(r"\bbpmn-problem\b")
+BEHAVIOUR_MARKER = re.compile(r"\bbpmn-behaviour\b")
 
 
 def test_counts_clauses(app: App) -> None:
@@ -87,3 +88,31 @@ def test_reports_a_worker_script_that_cannot_load(page: Page) -> None:
     page.route("**/worker_loader.js", lambda route: route.fulfill(status=404))
     page.goto("/")
     expect(App(page).status).to_contain_text("Prolog could not start", timeout=5_000)
+
+
+def test_reports_a_sound_model(app: App) -> None:
+    app.show_program(PROCESS)
+    expect(app.status.locator(".behaviour")).to_contain_text(
+        "✓ Sound: every run can end properly"
+    )
+    expect(app.element("work")).not_to_have_class(BEHAVIOUR_MARKER)
+
+
+def test_reports_deadlocks_and_outlines_where_runs_get_stuck(app: App) -> None:
+    app.show_program(DEADLOCK)
+    expect(app.status).to_contain_text("✗ Not sound")
+    expect(app.status.locator(".findings.behaviour li")).to_contain_text(
+        ["no run reaches an end without leaving tokens behind", "a run gets stuck waiting at join"]
+    )
+    expect(app.element("join")).to_have_class(BEHAVIOUR_MARKER)
+    expect(app.element("a")).not_to_have_class(BEHAVIOUR_MARKER)
+
+    # Repairing the split removes the finding and its outline.
+    app.show_program(DEADLOCK.replace("xor(split)", "and(split)"))
+    expect(app.status.locator(".behaviour")).to_contain_text("✓ Sound")
+    expect(app.element("join")).not_to_have_class(BEHAVIOUR_MARKER)
+
+
+def test_the_example_is_sound(app: App) -> None:
+    app.wait_rendered()
+    expect(app.status.locator(".behaviour")).to_contain_text("✓ Sound")

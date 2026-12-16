@@ -220,6 +220,6 @@ mod tests {
         let completion = complete("x(", 2, true).unwrap();
         assert_eq!(completion.replace, 2..2);
         assert_eq!(completion.items.len(), LIMIT.min(ENTRIES.len()));
-        assert_eq!(completion.items[0].label, "and(Id)");
+        assert_eq!(completion.items[0].label, "adhoc(Id, \"Name\", [])");
     }
 }

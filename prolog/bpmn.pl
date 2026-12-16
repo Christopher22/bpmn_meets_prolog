@@ -20,7 +20,16 @@
                    conditional(Expr) | link(Name)
         Activities task(Id, Name[, Kind])   Kind = user | service | script | send
                                             | receive | manual | business_rule
-                   subprocess(Id, Name, Body)
+                   subprocess(Id, Name, Body)   (Body = [] : collapsed)
+                   adhoc(Id, Name, Body[, Options])  ad-hoc subprocess: its
+                       activities are done at the performer's discretion,
+                       in any order; inner nodes need no incoming or outgoing
+                       flows. Options (all optional):
+                         ordering(parallel | sequential)       default parallel
+                         completion(all | some | any)          default some
+                         max(K)   how often one activity may run, default 1
+                       Only the ordering is part of the BPMN XML; completion
+                       and max are used by the behavioural analysis.
                    call(Id, Name, CalledElement)
         Gateways   xor(Id[,Name])  and(Id[,Name])  or(Id[,Name])
                    event_based(Id[,Name])  complex(Id[,Name])
@@ -42,6 +51,40 @@
         xml_document(+XmlTerm)//      XmlTerm -> characters
         bpmn_chars(+Model, -Chars)    model -> BPMN 2.0 XML text
         bpmn_write(+Model, +File)     model -> .bpmn file (with diagram layout)
+
+    Behaviour (section 6); Opts = list of Key-Value, defaults in bpmn_default/2
+        bpmn_soundness(+Model, +Opts, -soundness(Props))
+              bounded token game: deadlocks, option to complete, dead
+              activities, unsafe (accumulating) tokens, flows that carry
+              two tokens at once, sound = true/false
+        bpmn_traces(+Model, +Opts, -traces(Traces, Complete))
+              complete traces as lists of activity / named-event ids
+
+    Every behavioural query is bounded (states, tokens per position, traces)
+    and therefore terminates.
+
+    Semantics (BPMN 2.0, data-abstracted; conditions resolved nondeterministically)
+      Tasks, call activities and collapsed subprocesses consume one token from
+      an incoming flow and produce one on every outgoing flow (implicit
+      AND-split, implicit XOR-merge). xor: one in -> one out. event_based:
+      deferred choice, it fires together with one of its target events that
+      can happen now. and: one per incoming -> all out. or / complex:
+      non-local OR-join, split to a non-empty subset. start, end (terminate
+      kills its scope; an error end leaves through the error boundary of the
+      enclosing subprocess), throw/catch incl. link events. Message flows
+      between modelled nodes carry messages: a message start, a message catch
+      or a receive task with such a flow waits for one; messages to anything
+      else (a pool, a plain task) are not tracked, and a message from a pool
+      is always available. Boundary events fire nondeterministically while
+      their activity is active, a non-interrupting one at most once per
+      activation. adhoc: on entry every inner node without an incoming flow
+      becomes available (at most max(K) times); an available node may start
+      at any time (sequential: only while nothing else inside is running).
+      The subprocess may complete when nothing inside is running and its
+      completion option holds: all = every available node ran at least once,
+      some = at least one ran, any = always. Completion is a free choice,
+      standing in for BPMN's completionCondition. All processes of a model
+      run as one instance each. A state is final when no token is left.
 */
 
 :- module(bpmn, [ bpmn_db/2,
@@ -51,6 +94,9 @@
                   bpmn_chars/2,
                   bpmn_write/2,
                   xml_document//1,
+                  bpmn_default/2,
+                  bpmn_soundness/3,
+                  bpmn_traces/3,
                   op(700, xfy, =>),
                   op(700, xfx, ~>)
                 ]).
@@ -122,6 +168,10 @@ item(task(Id, N, K), C)     --> !,
                          manual, business_rule], task_kind) },
     [node(Id, task(K), N, C)].
 item(subprocess(Id, N, B), C) --> !, [node(Id, subprocess, N, C)], body(B, Id).
+item(adhoc(Id, N, B), C)    --> !, item(adhoc(Id, N, B, []), C).
+item(adhoc(Id, N, B, Os), C) --> !,
+    { adhoc_options(Os, Opts) },
+    [node(Id, adhoc(Opts), N, C)], body(B, Id).
 item(call(Id, N, Ref), C)   --> !, [node(Id, call(Ref), N, C)].
 item(lane(Id, N, Ms), C)    --> !, [lane(Id, N, C, Ms)].
 item(A => B, C)             --> !, chain(A => B, C, _, _).
@@ -130,6 +180,19 @@ item(G, C) -->
       ( Rest = [] -> N = none ; Rest = [N] ) }, !,
     [node(Id, gateway(K), N, C)].
 item(X, _) --> { domain_error(bpmn_element, X, bpmn_db/2) }.
+
+adhoc_options(Os, [ordering(O), completion(Cm), max(K)]) :-
+    must_be(list, Os),
+    (   member(X, Os), \+ memberchk(X, [ordering(_), completion(_), max(_)])
+    ->  domain_error(adhoc_option, X, bpmn_db/2)
+    ;   true
+    ),
+    ( memberchk(ordering(O), Os) -> true ; O = parallel ),
+    ( memberchk(completion(Cm), Os) -> true ; Cm = some ),
+    ( memberchk(max(K), Os) -> true ; K = 1 ),
+    must_be_member(O, [parallel, sequential], adhoc_ordering),
+    must_be_member(Cm, [all, some, any], adhoc_completion),
+    (   integer(K), K >= 1 -> true ; domain_error(adhoc_max, K, bpmn_db/2) ).
 
 interrupting(non_interrupting(T), T, false) :- !.
 interrupting(T, T, true).
@@ -205,13 +268,22 @@ problem(Db, end_has_outgoing(Id)) :-
 problem(Db, boundary_has_incoming(Id)) :-
     member(node(Id, boundary(_, _, _), _, _), Db), member(flow(_, _, Id, _, _), Db).
 problem(Db, no_incoming(Id)) :-
-    member(node(Id, T, _, _), Db),
-    \+ memberchk(T, [start(_), boundary(_, _, _)]),
+    member(node(Id, T, _, C), Db),
+    \+ memberchk(T, [start(_), boundary(_, _, _), catch(link(_))]),
+    \+ member(node(C, adhoc(_), _, _), Db),      % free entry inside ad-hoc
     \+ member(flow(_, _, Id, _, _), Db).
 problem(Db, no_outgoing(Id)) :-
-    member(node(Id, T, _, _), Db),
-    T \= end(_),
+    member(node(Id, T, _, C), Db),
+    T \= end(_), T \= throw(link(_)),
+    \+ member(node(C, adhoc(_), _, _), Db),      % free exit inside ad-hoc
     \+ member(flow(_, Id, _, _, _), Db).
+problem(Db, event_in_adhoc(Id)) :-              % BPMN: no start/end in ad-hoc
+    member(node(Id, T, _, C), Db),
+    ( T = start(_) ; T = end(_) ),
+    member(node(C, adhoc(_), _, _), Db).
+problem(Db, empty_adhoc(Id)) :-
+    member(node(Id, adhoc(_), _, _), Db),
+    \+ member(node(_, _, _, Id), Db).
 problem(Db, bad_attachment(B, On)) :-
     member(node(B, boundary(_, On, _), _, C), Db),
     \+ ( member(node(On, T, _, C), Db), activity(T) ).
@@ -253,6 +325,7 @@ problem(Db, not_in_any_lane(Id)) :-
 
 activity(task(_)).
 activity(subprocess).
+activity(adhoc(_)).
 activity(call(_)).
 
 default_allowed(T) :- activity(T).
@@ -282,7 +355,7 @@ pool_of(Db, X, P) :-
 
 container_pool(Db, C, P) :- member(pool(P, _, C), Db), !.
 container_pool(Db, C, P) :-
-    member(node(C, subprocess, _, C1), Db),
+    member(node(C, T, _, C1), Db), memberchk(T, [subprocess, adhoc(_)]),
     container_pool(Db, C1, P).
 
 ncname(A) :-
@@ -353,6 +426,7 @@ type_tag(catch(_),          'bpmn:intermediateCatchEvent').
 type_tag(throw(_),          'bpmn:intermediateThrowEvent').
 type_tag(boundary(_, _, _), 'bpmn:boundaryEvent').
 type_tag(subprocess,        'bpmn:subProcess').
+type_tag(adhoc(_),          'bpmn:adHocSubProcess').
 type_tag(call(_),           'bpmn:callActivity').
 type_tag(task(K), Tag)    :- task_tag(K, Tag).
 type_tag(gateway(K), Tag) :- gateway_tag(K, Tag).
@@ -375,6 +449,10 @@ gateway_tag(complex,     'bpmn:complexGateway').
 type_attrs(boundary(_, On, I), _, _, [attachedToRef=On, cancelActivity=CA]) :- !,
     ( I == false -> CA = false ; CA = none ).
 type_attrs(call(Ref), Db, Id, [calledElement=Ref | D]) :- !, default_attr(Db, Id, D).
+type_attrs(adhoc(Opts), Db, Id, [ordering=O | D]) :- !,
+    memberchk(ordering(O0), Opts),
+    ( O0 == sequential -> O = 'Sequential' ; O = 'Parallel' ),
+    default_attr(Db, Id, D).
 type_attrs(T, Db, Id, D) :- default_allowed(T), !, default_attr(Db, Id, D).
 type_attrs(_, _, _, []).
 
@@ -382,6 +460,7 @@ default_attr(Db, Id, [default=F]) :- member(flow(F, Id, _, default, _), Db), !.
 default_attr(_, _, []).
 
 type_children(subprocess, Db, Id, Kids) :- !, flow_elements(Db, Id, Kids).
+type_children(adhoc(_), Db, Id, Kids) :- !, flow_elements(Db, Id, Kids).
 type_children(Type, _, Id, Defs) :-
     event_trigger(Type, _, T), !,
     event_definition(T, Id, Defs).
@@ -443,7 +522,7 @@ node_size(_, 100, 80).
 diagrams_xml(Db, Def, PlaneOf, [Main | Subs]) :-
     main_layout(Db, Items),
     di_xml(Db, Def, PlaneOf, Items, Main),
-    findall(D, ( member(node(S, subprocess, _, _), Db),
+    findall(D, ( member(node(S, T, _, _), Db), memberchk(T, [subprocess, adhoc(_)]),
                  content(Db, S, 0, 0, [], Sh, Ed0, Ls, _, _, _),
                  separate(Ls, Ed0, Ed),
                  append(Sh, Ed, Is),
@@ -468,7 +547,8 @@ item_xml(_, edge(F, Pts), element('bpmndi:BPMNEdge', [id=DI, bpmnElement=F], WPs
 
 shape_extra(Db, Id, [isHorizontal=true]) :-
     ( member(pool(Id, _, _), Db) ; member(lane(Id, _, _, _), Db) ), !.
-shape_extra(Db, Id, [isExpanded=false]) :- member(node(Id, subprocess, _, _), Db), !.
+shape_extra(Db, Id, [isExpanded=false]) :-
+    member(node(Id, T, _, _), Db), memberchk(T, [subprocess, adhoc(_)]), !.
 shape_extra(Db, Id, [isMarkerVisible=true]) :- member(node(Id, gateway(xor), _, _), Db), !.
 shape_extra(_, _, []).
 
@@ -1075,3 +1155,517 @@ cat(Parts, Atom) :-
     maplist(value_chars, Parts, Css),
     append(Css, Cs),
     atom_chars(Atom, Cs).
+
+/* =====================================================================
+   6. Behaviour: bounded token game, soundness, traces
+   ---------------------------------------------------------------------
+      Works on the flat facts of bpmn_db/2 (semantics: see the header).
+      A state is a sorted list (duplicates kept) of tokens:
+        f(Flow)        on a sequence flow
+        e(Node)        a node enabled without a flow (start, link catch,
+                       entry of a subprocess without start event)
+        a(Activity)    an activity that is running (boundary events,
+                       expanded and ad-hoc subprocesses)
+        avail(Node, K) an ad-hoc inner node that may still start K times
+        fired(Event)   a non-interrupting boundary event fired during the
+                       current activation of its activity
+        m(MessageFlow) a message in transit
+      Every query is bounded (states, tokens per position, traces), so it
+      always terminates.
+   ===================================================================== */
+
+bpmn_default(max_states, 4000).
+bpmn_default(token_cap, 2).
+bpmn_default(visit_bound, 2).
+bpmn_default(max_traces, 500).
+bpmn_default(max_trace_len, 120).
+bpmn_default(max_expansions, 200000).
+
+opt(Opts, K, V) :- ( memberchk(K-V0, Opts) -> V = V0 ; bpmn_default(K, V) ).
+
+/* ----------------------------------------------------------------- net --- */
+
+%  net(Db, Nodes, Outs, Ins, MOuts, MIns, Kids, Roots, Flows, Boundaries):
+%  assocs for O(log n) lookup
+sem_net(Model, net(Db, Nodes, Outs, Ins, MOuts, MIns, Kids, Roots, Flows, Bnds)) :-
+    bpmn_db(Model, Db),
+    findall(Id-n(T, N, C), member(node(Id, T, N, C), Db), NPs),
+    pairs_to_assoc(NPs, Nodes),
+    findall(S-F, member(flow(F, S, _, _, _), Db), OPs),   group(OPs, Outs),
+    findall(T-F, member(flow(F, _, T, _, _), Db), IPs),   group(IPs, Ins),
+    findall(S-M, ( member(mflow(M, S, T, _), Db), receiver(Db, T) ), MOPs),
+    group(MOPs, MOuts),
+    findall(T-M, ( member(mflow(M, S, T, _), Db), receiver(Db, T),
+                   member(node(S, _, _, _), Db) ), MIPs),
+    group(MIPs, MIns),
+    findall(C-Id, member(node(Id, _, _, C), Db), KPs),    group(KPs, Kids),
+    findall(P, member(process(P, _), Db), Roots),
+    findall(F-fl(S, T, C), member(flow(F, S, T, _, C), Db), FPs), pairs_to_assoc(FPs, Flows),
+    findall(A-(B-(Tr-I)), member(node(B, boundary(Tr, A, I), _, _), Db), BPs), group(BPs, Bnds).
+
+%  receiver(+Db, +Target): a node that waits for messages (tracked as tokens)
+receiver(Db, T) :- member(node(T, Ty, _, _), Db), !, needs_message(Ty).
+
+needs_message(catch(message)).
+needs_message(task(receive)).
+needs_message(start(message)).
+
+%  pairs_to_assoc(+Pairs, -Assoc): like list_to_assoc/2, the last pair of a
+%  duplicate key wins (duplicate ids are reported by bpmn_check/2)
+pairs_to_assoc(Pairs, A) :- empty_assoc(E), foldl(put_pair, Pairs, E, A).
+put_pair(K-V, A0, A) :- put_assoc(K, A0, V, A).
+
+group(Pairs, Assoc) :-
+    keysort(Pairs, S), group_sorted(S, G), pairs_to_assoc(G, Assoc).
+group_sorted([], []).
+group_sorted([K-V|T], [K-[V|Vs]|G]) :- same_key(K, T, Vs, R), group_sorted(R, G).
+same_key(K, [K1-V|T], [V|Vs], R) :- K1 == K, !, same_key(K, T, Vs, R).
+same_key(_, R, [], R).
+
+lk(A, K, V) :- ( get_assoc(K, A, V0) -> V = V0 ; V = [] ).
+
+node(net(_, Ns, _, _, _, _, _, _, _, _), Id, T, N, C) :- get_assoc(Id, Ns, n(T, N, C)).
+outs(net(_, _, O, _, _, _, _, _, _, _), Id, Fs) :- lk(O, Id, Fs).
+ins(net(_, _, _, I, _, _, _, _, _, _), Id, Fs)  :- lk(I, Id, Fs).
+mouts(net(_, _, _, _, MO, _, _, _, _, _), Id, Ms) :- lk(MO, Id, Ms).
+mins(net(_, _, _, _, _, MI, _, _, _, _), Id, Ms)  :- lk(MI, Id, Ms).
+kids(net(_, _, _, _, _, _, K, _, _, _), C, Ks) :- lk(K, C, Ks).
+flow_target(net(_, _, _, _, _, _, _, _, Fl, _), F, T) :- get_assoc(F, Fl, fl(_, T, _)).
+flow_container(net(_, _, _, _, _, _, _, _, Fl, _), F, C) :- get_assoc(F, Fl, fl(_, _, C)).
+boundaries(net(_, _, _, _, _, _, _, _, _, B), Id, Bs) :- lk(B, Id, Bs).
+has_boundary(net(_, _, _, _, _, _, _, _, _, B), Id) :- get_assoc(Id, B, [_|_]).
+
+expanded(Net, Id) :- node(Net, Id, subprocess, _, _), kids(Net, Id, [_|_]).
+is_subprocess(Net, S) :- node(Net, S, subprocess, _, _).
+adhoc(Net, Id, Opts) :- node(Net, Id, adhoc(Opts), _, _).
+
+%  adhoc_entries(+Net, +AdHoc, -Nodes): inner nodes without incoming flow
+adhoc_entries(Net, A, Xs) :-
+    kids(Net, A, Ks),
+    findall(X, ( member(X, Ks), node(Net, X, T, _, _),
+                 T \= boundary(_, _, _), ins(Net, X, []) ), Xs).
+
+%  inside(+Net, +Node, +Scope): Node is (transitively) contained in Scope
+inside(Net, N, S) :- node(Net, N, _, _, C), ( C == S -> true ; inside(Net, C, S) ).
+
+token_inside(Net, f(F), S) :- flow_container(Net, F, C), ( C == S ; inside(Net, C, S) ), !.
+token_inside(Net, e(N), S) :- inside(Net, N, S).
+token_inside(Net, a(N), S) :- inside(Net, N, S).
+token_inside(Net, avail(N, _), S) :- inside(Net, N, S).
+token_inside(Net, fired(N), S) :- inside(Net, N, S).
+
+busy_token(f(_)).
+busy_token(e(_)).
+busy_token(a(_)).
+
+/* -------------------------------------------------------------- tokens --- */
+
+add_tokens(Ts, S0, S) :- append(Ts, S0, S1), tsort(S1, S).
+take(T, S0, S) :- select(T, S0, S), !.        % S0 sorted -> S sorted
+
+%  take_in(+Net, +Node, +S0, -S): consume one activation token of Node
+take_in(Net, N, S0, S) :-
+    ins(Net, N, Fs),
+    (   member(F, Fs), memberchk(f(F), S0), take(f(F), S0, S)
+    ;   memberchk(e(N), S0), take(e(N), S0, S)
+    ).
+
+out_tokens(Net, N, Ts) :-
+    outs(Net, N, Fs), findall(f(F), member(F, Fs), T1),
+    mouts_tokens(Net, N, T2),
+    append(T1, T2, Ts).
+
+mouts_tokens(Net, N, Ts) :- mouts(Net, N, Ms), findall(m(M), member(M, Ms), Ts).
+
+%  receive_msg(+Net, +Node, +S0, -S): a node with incoming message flows from
+%  modelled senders consumes one message
+receive_msg(Net, N, S0, S) :-
+    node(Net, N, T, _, _),
+    (   needs_message(T), mins(Net, N, Ms), Ms = [_|_]
+    ->  member(M, Ms), memberchk(m(M), S0), take(m(M), S0, S)
+    ;   S = S0
+    ).
+
+%  tsort(+List, -Sorted): sort keeping duplicates (standard order of terms)
+tsort(L, S) :- tag_x(L, P), keysort(P, SP), pairs_keys(SP, S).
+tag_x([], []).
+tag_x([X|Xs], [X-x|Ps]) :- tag_x(Xs, Ps).
+
+/* ------------------------------------------------------------- initial --- */
+
+sem_initial(Net, S) :-
+    Net = net(_, _, _, _, _, _, _, Roots, _, _),
+    maplist(scope_entry(Net), Roots, Tss),
+    append(Tss, Ts), tsort(Ts, S).
+
+%  scope_entry(+Net, +Scope, -Tokens): nondeterministic for alternative starts
+scope_entry(Net, Scope, Ts) :-
+    kids(Net, Scope, Ks),
+    findall(St, ( member(St, Ks), node(Net, St, start(_), _, _) ), Starts),
+    (   Starts = []
+    ->  findall(e(X), ( member(X, Ks), node(Net, X, T, _, _),
+                       T \= boundary(_, _, _), T \= catch(link(_)), ins(Net, X, []) ), Ts)
+    ;   is_subprocess(Net, Scope)
+    ->  findall(e(St), ( member(St, Starts), node(Net, St, start(none), _, _) ), Ts0),
+        ( Ts0 = [] -> findall(e(St), member(St, Starts), Ts) ; Ts = Ts0 )
+    ;   findall(St, ( member(St, Starts),
+                      \+ ( node(Net, St, start(message), _, _), mins(Net, St, [_|_]) ) ),
+                Free),
+        (   Free = [] -> Ts = []                       % started by a message only
+        ;   member(St, Free), Ts = [e(St)]
+        )
+    ).
+
+/* ---------------------------------------------------------------- step --- */
+
+%  sem_step(+Net, +S0, -Label, -S)   Label = Node id (visible) or tau(_)
+sem_step(Net, S0, L, S) :-                     % a node with a token before it
+    enabled_node(Net, S0, N),
+    node(Net, N, T, _, C),
+    fire(T, Net, N, C, S0, L, S1),
+    tsort(S1, S).
+sem_step(Net, S0, L, S) :-                     % a running activity ends
+    member(a(A), S0),                          % or one of its boundaries fires
+    (   complete_active(Net, A, S0, L, S1)
+    ;   boundaries(Net, A, Bs), member(B-(_-I), Bs),
+        fire_boundary(Net, A, B, I, S0, L, S1)
+    ),
+    tsort(S1, S).
+sem_step(Net, S0, L, S) :-                     % an ad-hoc inner node starts
+    member(avail(X, K), S0),
+    node(Net, X, T, _, A),
+    adhoc(Net, A, Opts),
+    (   memberchk(ordering(sequential), Opts)
+    ->  \+ ( member(Tok, S0), busy_token(Tok), token_inside(Net, Tok, A) )
+    ;   true
+    ),
+    take(avail(X, K), S0, S1),
+    K1 is K - 1,
+    ( K1 > 0 -> add_tokens([avail(X, K1), e(X)], S1, S2) ; add_tokens([e(X)], S1, S2) ),
+    fire(T, Net, X, A, S2, L, S3),
+    tsort(S3, S).
+sem_step(Net, S0, L, S) :-                     % a message starts a process
+    member(m(M), S0),
+    Net = net(Db, _, _, _, _, _, _, _, _, _),
+    memberchk(mflow(M, _, St, _), Db),
+    node(Net, St, start(message), _, _),
+    take(m(M), S0, S1),
+    out_tokens(Net, St, Ts), add_tokens(Ts, S1, S2),
+    label(Net, St, L), tsort(S2, S).
+
+enabled_node(Net, S0, N) :-
+    findall(X, ( member(Tok, S0), tok_node(Net, Tok, X) ), Xs0),
+    sort(Xs0, Xs), member(N, Xs).
+tok_node(Net, f(F), N) :- flow_target(Net, F, N).
+tok_node(_, e(N), N).
+
+%  label(+Net, +Node, -Label): activities and named events are visible
+label(Net, N, L) :-
+    node(Net, N, T, Name, _),
+    (   ( activity(T) ; Name \== none, Name \== [], T \= gateway(_) ) -> L = N
+    ;   L = tau(N)
+    ).
+
+% --- activities
+fire(T, Net, N, _, S0, L, S) :-
+    activity(T),
+    take_in(Net, N, S0, S1),
+    receive_msg(Net, N, S1, S2),
+    (   adhoc(Net, N, Opts)
+    ->  memberchk(max(K), Opts), adhoc_entries(Net, N, Xs),
+        findall(avail(X, K), member(X, Xs), Av),
+        add_tokens([a(N)|Av], S2, S), L = tau(enter(N))
+    ;   expanded(Net, N)
+    ->  scope_entry(Net, N, Inner), add_tokens([a(N)|Inner], S2, S), L = tau(enter(N))
+    ;   has_boundary(Net, N)
+    ->  add_tokens([a(N)], S2, S), L = tau(begin(N))
+    ;   out_tokens(Net, N, Ts), add_tokens(Ts, S2, S), label(Net, N, L)
+    ).
+% --- gateways
+fire(gateway(event_based), Net, N, _, S0, L, S) :- !,
+    % deferred choice: the gateway and the first of its events fire together
+    take_in(Net, N, S0, S1), outs(Net, N, Fs), member(F, Fs), flow_target(Net, F, X),
+    node(Net, X, TX, _, CX), add_tokens([f(F)], S1, S2),
+    fire(TX, Net, X, CX, S2, L, S).
+fire(gateway(xor), Net, N, _, S0, tau(N), S) :- !,
+    take_in(Net, N, S0, S1), outs(Net, N, Fs), member(F, Fs), add_tokens([f(F)], S1, S).
+fire(gateway(and), Net, N, _, S0, tau(N), S) :- !,
+    ins(Net, N, Fs),
+    (   Fs = [] -> take(e(N), S0, S1)
+    ;   take_all(Fs, S0, S1)
+    ),
+    out_tokens(Net, N, Ts), add_tokens(Ts, S1, S).
+fire(gateway(_), Net, N, _, S0, tau(N), S) :-          % or, complex
+    or_join_enabled(Net, N, S0, Present),
+    take_all(Present, S0, S1),
+    outs(Net, N, Fs), nonempty_subset(Fs, Sub),
+    findall(f(F), member(F, Sub), Ts), add_tokens(Ts, S1, S).
+% --- events
+fire(start(_), Net, N, _, S0, L, S) :-
+    take(e(N), S0, S1), out_tokens(Net, N, Ts), add_tokens(Ts, S1, S), label(Net, N, L).
+fire(catch(_), Net, N, _, S0, L, S) :-
+    take_in(Net, N, S0, S1),
+    receive_msg(Net, N, S1, S2),
+    out_tokens(Net, N, Ts), add_tokens(Ts, S2, S), label(Net, N, L).
+fire(throw(Tr), Net, N, C, S0, L, S) :-
+    take_in(Net, N, S0, S1),
+    (   Tr = link(Name), link_targets(Net, C, Name, Xs), Xs = [_|_]
+    ->  findall(e(X), member(X, Xs), Ts0), mouts_tokens(Net, N, Ms), append(Ts0, Ms, Ts)
+    ;   out_tokens(Net, N, Ts)
+    ),
+    add_tokens(Ts, S1, S), label(Net, N, L).
+fire(end(Tr), Net, N, C, S0, L, S) :-
+    take_in(Net, N, S0, S1),
+    mouts_tokens(Net, N, Ms), add_tokens(Ms, S1, S2),
+    label(Net, N, L),
+    (   Tr == terminate
+    ->  kill_scope(Net, C, S2, S)
+    ;   Tr == error, enclosing_error_boundary(Net, C, Sub, B)
+    ->  kill_scope(Net, Sub, S2, S3), take(a(Sub), S3, S4), drop_fired(Net, Sub, S4, S5),
+        out_tokens(Net, B, Ts), add_tokens(Ts, S5, S)
+    ;   S = S2
+    ).
+
+take_all([], S, S).
+take_all([F|Fs], S0, S) :- take(f(F), S0, S1), take_all(Fs, S1, S).
+
+nonempty_subset(Xs, Sub) :- subset_(Xs, Sub), Sub = [_|_].
+subset_([], []).
+subset_([X|Xs], [X|Ys]) :- subset_(Xs, Ys).
+subset_([_|Xs], Ys) :- subset_(Xs, Ys).
+
+%  link_targets(+Net, +Container, +Name, -Catches): link catches of the
+%  same name in the same container
+link_targets(Net, C, Name, Xs) :-
+    kids(Net, C, Ks),
+    findall(X, ( member(X, Ks), node(Net, X, catch(link(Name)), _, _) ), Xs).
+
+%  kill_scope(+Net, +Scope, +S0, -S): drop every token inside Scope
+kill_scope(_, _, [], []).
+kill_scope(Net, Sc, [T|Ts], R) :-
+    (   T \= m(_), token_inside(Net, T, Sc) -> R = R1 ; R = [T|R1] ),
+    kill_scope(Net, Sc, Ts, R1).
+
+enclosing_error_boundary(Net, C, Sub, B) :-
+    is_subprocess(Net, C),
+    (   boundaries(Net, C, Bs), member(B-(error-_), Bs) -> Sub = C
+    ;   node(Net, C, _, _, C1), enclosing_error_boundary(Net, C1, Sub, B)
+    ).
+
+%  complete_active(+Net, +Activity, +S0, -Label, -S)
+complete_active(Net, A, S0, L, S) :-
+    take(a(A), S0, S1),
+    (   adhoc(Net, A, Opts)
+    ->  \+ ( member(T, S1), busy_token(T), token_inside(Net, T, A) ),
+        memberchk(completion(Cm), Opts), memberchk(max(K), Opts),
+        adhoc_entries(Net, A, Xs),
+        findall(X, ( member(X, Xs), memberchk(avail(X, K), S1) ), Untouched),
+        (   Cm == all  -> Untouched == []
+        ;   Cm == some -> length(Xs, NX), length(Untouched, NU), ( NX =:= 0 ; NU < NX )
+        ;   true
+        ),
+        kill_scope(Net, A, S1, S2)              % what was not started is dropped
+    ;   expanded(Net, A)
+    ->  \+ ( member(T, S1), T \= m(_), T \= fired(_), token_inside(Net, T, A) ),
+        kill_scope(Net, A, S1, S2)
+    ;   S2 = S1
+    ),
+    drop_fired(Net, A, S2, S3),
+    out_tokens(Net, A, Ts), add_tokens(Ts, S3, S), label(Net, A, L).
+
+%  fire_boundary(+Net, +Activity, +Event, +Interrupting, +S0, -Label, -S)
+fire_boundary(Net, A, B, I, S0, L, S) :-
+    out_tokens(Net, B, Ts0),
+    (   I == true
+    ->  take(a(A), S0, S1), kill_scope(Net, A, S1, S2), drop_fired(Net, A, S2, S3),
+        Ts = Ts0
+    ;   \+ memberchk(fired(B), S0), S3 = S0, Ts = [fired(B)|Ts0]
+    ),
+    add_tokens(Ts, S3, S), label(Net, B, L).
+
+%  drop_fired(+Net, +Activity, +S0, -S): its activation is over
+drop_fired(Net, A, S0, S) :-
+    boundaries(Net, A, Bs),
+    foldl(drop_fired_, Bs, S0, S).
+drop_fired_(B-_, S0, S) :- ( take(fired(B), S0, S1) -> S = S1 ; S = S0 ).
+
+/* ------------------------------------------------------- OR-join check --- */
+
+%  or_join_enabled(+Net, +Gateway, +S, -Present): some incoming flows carry a
+%  token, and no other token can still reach one of the empty ones
+or_join_enabled(Net, N, S, Present) :-
+    ins(Net, N, Fs),
+    (   Fs = [] -> memberchk(e(N), S), Present = []
+    ;   findall(F, ( member(F, Fs), memberchk(f(F), S) ), Present),
+        Present = [_|_],
+        findall(F, ( member(F, Fs), \+ memberchk(f(F), S) ), Empty),
+        findall(T, ( member(T, S), busy_token(T), \+ ( T = f(F0), memberchk(F0, Fs) ) ),
+                Others0),
+        findall(T, ( member(T, S), T = avail(_, _) ), Avail),
+        append(Others0, Avail, Others),
+        \+ ( member(T, Others), member(E, Empty), can_reach(Net, T, E, N) )
+    ).
+
+%  can_reach(+Net, +Token, +Flow, +Avoid): DFS over the flow graph
+can_reach(Net, Tok, Target, Avoid) :-
+    tok_start_nodes(Net, Tok, Ns),
+    reach_nodes(Net, Ns, Avoid, [], Target).
+tok_start_nodes(Net, f(F), [T]) :- flow_target(Net, F, T).
+tok_start_nodes(_, e(N), [N]).
+tok_start_nodes(Net, a(A), [A|Ks]) :- kids(Net, A, Ks).
+tok_start_nodes(_, avail(X, _), [X]).
+
+reach_nodes(Net, [N|Ns], Avoid, Seen, Target) :-
+    (   ( N == Avoid ; memberchk(N, Seen) )
+    ->  reach_nodes(Net, Ns, Avoid, Seen, Target)
+    ;   outs(Net, N, Fs),
+        (   memberchk(Target, Fs) -> true
+        ;   findall(X, ( member(F, Fs), flow_target(Net, F, X) ), Xs),
+            findall(B, ( boundaries(Net, N, Bs), member(B-_, Bs) ), BXs),
+            append([Xs, BXs, Ns], Next),
+            reach_nodes(Net, Next, Avoid, [N|Seen], Target)
+        )
+    ).
+
+/* ------------------------------------------------------------- explore --- */
+
+%  sem_final(+S): no token left but messages nobody waits for any more
+sem_final(S) :- \+ ( member(T, S), T \= m(_) ).
+
+%  sem_explore(+Net, +Opts, -graph(Inits, Edges, States, Truncated, Unsafe))
+%  Level-wise BFS. A successor with more than token_cap equal tokens is not
+%  explored; its token is reported in Unsafe and the edge leads to the
+%  pseudo state 'overflow'. A new successor beyond max_states is dropped
+%  (Truncated = true) and the edge leads to the pseudo state 'unexplored'.
+%  Either way its source does not count as a deadlock.
+sem_explore(Net, Opts, graph(Inits, Edges, States, Truncated, Unsafe)) :-
+    opt(Opts, max_states, Max), opt(Opts, token_cap, Cap),
+    findall(S, sem_initial(Net, S), Inits0), sort(Inits0, Inits),
+    empty_assoc(V0), mark_all(Inits, V0, V1), length(Inits, N0),
+    bfs(Inits, [], Net, Cap, Max, N0, V1, V, [], Edges0, [], Unsafe0, false, Truncated),
+    assoc_to_keys(V, States), reverse(Edges0, Edges), sort(Unsafe0, Unsafe).
+
+mark_all([], V, V).
+mark_all([S|Ss], V0, V) :- put_assoc(S, V0, s, V1), mark_all(Ss, V1, V).
+
+bfs([], [], _, _, _, _, V, V, E, E, U, U, T, T) :- !.
+bfs([], Next, Net, Cap, Max, N, V0, V, E0, E, U0, U, T0, T) :- !,
+    reverse(Next, Queue),
+    bfs(Queue, [], Net, Cap, Max, N, V0, V, E0, E, U0, U, T0, T).
+bfs([S|Q], Next0, Net, Cap, Max, N0, V0, V, E0, E, U0, U, T0, T) :-
+    findall(L-S1, sem_step(Net, S, L, S1), Succ0), sort(Succ0, Succ),
+    expand(Succ, S, Cap, Max, N0, N1, V0, V1, E0, E1, U0, U1, T0, T1, Next0, Next1),
+    bfs(Q, Next1, Net, Cap, Max, N1, V1, V, E1, E, U1, U, T1, T).
+
+expand([], _, _, _, N, N, V, V, E, E, U, U, T, T, Nx, Nx).
+expand([L-S1|Ss], S, Cap, Max, N0, N, V0, V, E0, E, U0, U, T0, T, Nx0, Nx) :-
+    (   over_cap(S1, Cap, Pos)
+    ->  U1 = [Pos|U0], V1 = V0, E1 = [e(S, L, overflow)|E0], T1 = T0, N1 = N0, Nx1 = Nx0
+    ;   get_assoc(S1, V0, _)
+    ->  E1 = [e(S, L, S1)|E0], V1 = V0, U1 = U0, T1 = T0, N1 = N0, Nx1 = Nx0
+    ;   N0 >= Max
+    ->  V1 = V0, E1 = [e(S, L, unexplored)|E0], U1 = U0, T1 = true, N1 = N0, Nx1 = Nx0
+    ;   put_assoc(S1, V0, s, V1), E1 = [e(S, L, S1)|E0], U1 = U0, T1 = T0,
+        N1 is N0 + 1, Nx1 = [S1|Nx0]
+    ),
+    expand(Ss, S, Cap, Max, N1, N, V1, V, E1, E, U1, U, T1, T, Nx1, Nx).
+
+over_cap(S, Cap, Tok) :- append(_, [Tok|Rest], S), count_prefix(Tok, Rest, 1, C), C > Cap, !.
+count_prefix(T, [T1|R], C0, C) :- T1 == T, !, C1 is C0 + 1, count_prefix(T, R, C1, C).
+count_prefix(_, _, C, C).
+
+/* ----------------------------------------------------------- soundness --- */
+
+%  bpmn_soundness(+Model, +Opts, -soundness(Props)), Props (if truncated,
+%  states beyond the bound count as able to complete, and dead activities
+%  may only lie beyond it):
+%    states-N                 explored states
+%    truncated-Bool           max_states was reached: the result is partial
+%    initial_states-N
+%    final_reachable-Bool     some run ends without tokens left
+%    deadlocks-count(N, examples(States))   stuck states, up to 3 examples
+%    no_option_to_complete-N  states from which no run ends properly
+%    dead_activities-Ids      activities no run executes
+%    unsafe_tokens-Tokens     tokens that pile up beyond token_cap
+%    multiple_tokens-Tokens   flow tokens that occur twice in one state: a
+%                             possible lack of synchronisation (does not
+%                             affect 'sound')
+%    sound-Bool
+bpmn_soundness(Model, Opts, soundness([ states-NS, truncated-Tr, initial_states-NI,
+        final_reachable-FR, deadlocks-DL, no_option_to_complete-NOC,
+        dead_activities-Dead, unsafe_tokens-Unsafe, multiple_tokens-Multi,
+        sound-Sound ])) :-
+    sem_net(Model, Net),
+    sem_explore(Net, Opts, graph(Inits, Edges, States, Tr, Unsafe)),
+    length(States, NS), length(Inits, NI),
+    findall(S, ( member(S, States), sem_final(S) ), Finals),
+    ( Finals = [] -> FR = false ; FR = true ),
+    findall(F-x, member(e(F, _, _), Edges), HO0), sort(HO0, HO), list_to_assoc(HO, HasOut),
+    findall(S, ( member(S, States), \+ sem_final(S), \+ get_assoc(S, HasOut, _) ), DL0),
+    length(DL0, NDL), first_n(3, DL0, DLx), DL = count(NDL, examples(DLx)),
+    coreach([unexplored|Finals], Edges, Co),
+    findall(S, ( member(S, States), \+ get_assoc(S, Co, _) ), NOC0), length(NOC0, NOC),
+    findall(L, ( member(e(_, L, _), Edges), atom(L) ), Fired0), sort(Fired0, Fired),
+    Net = net(Db, _, _, _, _, _, _, _, _, _),
+    findall(A, ( member(node(A, T, _, _), Db), activity(T), \+ expanded(Net, A),
+                 \+ memberchk(A, Fired) ), Dead),
+    findall(f(F), ( member(S, States), append(_, [f(F), f(F)|_], S) ), Multi0),
+    sort(Multi0, Multi),
+    (   Tr == false, FR == true, NDL =:= 0, NOC =:= 0, Dead == [], Unsafe == []
+    ->  Sound = true ; Sound = false ).
+
+first_n(N, L, P) :- length(L, Len), ( Len =< N -> P = L ; length(P, N), append(P, _, L) ).
+
+%  coreach(+Finals, +Edges, -Co): the states from which a final one is reachable
+coreach(Finals, Edges, Co) :-
+    findall(T-F, member(e(F, _, T), Edges), Rev0), group(Rev0, Rev),
+    empty_assoc(C0), mark_all(Finals, C0, C1),
+    coreach_back(Finals, Rev, C1, Co).
+coreach_back([], _, C, C).
+coreach_back([S|Q], Rev, C0, C) :-
+    lk(Rev, S, Preds),
+    findall(P, ( member(P, Preds), \+ get_assoc(P, C0, _) ), New0), sort(New0, New),
+    mark_all(New, C0, C1), append(Q, New, Q1), coreach_back(Q1, Rev, C1, C).
+
+/* -------------------------------------------------------------- traces --- */
+
+%  bpmn_traces(+Model, +Opts, -traces(Traces, Complete))  Complete=false if capped
+%  Explicit-stack DFS restricted to states that can still reach a final state;
+%  bounded by visit_bound (per state on the current path), max_trace_len,
+%  max_traces and max_expansions.
+bpmn_traces(Model, Opts, traces(Traces, Complete)) :-
+    sem_net(Model, Net),
+    sem_explore(Net, Opts, graph(Inits, Edges, States, Tr, _)),
+    opt(Opts, visit_bound, VB), opt(Opts, max_traces, MT), opt(Opts, max_trace_len, ML),
+    opt(Opts, max_expansions, MX),
+    findall(S, ( member(S, States), sem_final(S) ), Finals),
+    coreach(Finals, Edges, Co),
+    findall(F-(L-T), ( member(e(F, L, T), Edges), get_assoc(T, Co, _) ), Ps), group(Ps, Succ),
+    findall(st(I, [], [I], 0), ( member(I, Inits), get_assoc(I, Co, _) ), Stack0),
+    empty_assoc(F0), trace_dfs(Stack0, Succ, VB, ML, MT, MX, F0-0, FA-_, Capped),
+    assoc_to_keys(FA, Ts1), length(Ts1, N),
+    (   N > MT -> length(Traces, MT), append(Traces, _, Ts1), Complete = false
+    ;   Traces = Ts1,
+        ( ( Tr == true ; Capped == true ) -> Complete = false ; Complete = true )
+    ).
+
+trace_dfs([], _, _, _, _, _, F, F, false).
+trace_dfs([st(S, Rev, Seen, D)|Stack], Succ, VB, ML, MT, MX, FA0-NF0, F, Capped) :-
+    (   MX =< 0 -> F = FA0-NF0, Capped = true
+    ;   NF0 > MT -> F = FA0-NF0, Capped = true
+    ;   (   sem_final(S), reverse(Rev, T), \+ get_assoc(T, FA0, _)
+        ->  put_assoc(T, FA0, t, FA1), NF1 is NF0 + 1
+        ;   FA1 = FA0, NF1 = NF0
+        ),
+        (   D >= ML -> New = []
+        ;   lk(Succ, S, Next), D1 is D + 1,
+            findall(st(S1, Rev1, [S1|Seen], D1),
+                    ( member(L-S1, Next), count_occ(Seen, S1, K), K < VB,
+                      ( atom(L) -> Rev1 = [L|Rev] ; Rev1 = Rev ) ), New)
+        ),
+        append(New, Stack, Stack1), MX1 is MX - 1,
+        trace_dfs(Stack1, Succ, VB, ML, MT, MX1, FA1-NF1, F, Capped)
+    ).
+
+count_occ([], _, 0).
+count_occ([X|Xs], Y, N) :- count_occ(Xs, Y, N0), ( X == Y -> N is N0 + 1 ; N = N0 ).

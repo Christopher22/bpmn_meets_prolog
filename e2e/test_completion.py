@@ -31,7 +31,7 @@ def test_ctrl_space_offers_everything(app: App) -> None:
     app.select(0)
     expect(app.completions).to_have_count(0)
     app.page.keyboard.press("Control+Space")
-    expect(app.completions.locator(LABEL).first).to_have_text("and(Id)")
+    expect(app.completions.locator(LABEL).first).to_have_text("adhoc(Id, \"Name\", [])")
     expect(app.completions.locator(LABEL).filter(has_text="bpmn(Id, [])")).to_have_count(1)
 
 
