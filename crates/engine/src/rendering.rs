@@ -84,6 +84,11 @@ impl fmt::Display for Problem {
             "boundary_has_incoming" => write!(f, "boundary event {a} has an incoming flow"),
             "no_incoming" => write!(f, "{a} has no incoming sequence flow"),
             "no_outgoing" => write!(f, "{a} has no outgoing sequence flow"),
+            "event_in_adhoc" => write!(
+                f,
+                "{a} is a start or end event inside an ad-hoc sub-process"
+            ),
+            "empty_adhoc" => write!(f, "ad-hoc sub-process {a} contains no activities"),
             "bad_attachment" => write!(
                 f,
                 "boundary event {a} is attached to {b}, which is not an activity next to it"

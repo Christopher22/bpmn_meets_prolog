@@ -22,6 +22,15 @@ PROBLEMS = """\
 model(bpmn(m, [process(p, "P", [start(begin), task(work, "T"), end(finish), begin => work])])).
 """
 
+# An exclusive split joined by a parallel gateway: every run gets stuck at `join`.
+DEADLOCK = """\
+:- use_module(bpmn).
+model(bpmn(m, [process(p, "P", [
+    start(begin), xor(split), task(a, "A"), task(b, "B"), and(join), end(finish),
+    begin => split => [a, b] => join => finish
+])])).
+"""
+
 # Never answers: only the client's deadline ends it.
 ENDLESS = """\
 :- use_module(bpmn).

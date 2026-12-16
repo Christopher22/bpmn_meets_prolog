@@ -4,7 +4,7 @@
 
 use scryer_prolog::Term;
 
-use crate::{Diagnostic, EngineError, Outcome, Problem, Rendering};
+use crate::{Behaviour, Diagnostic, EngineError, Finding, Outcome, Problem, Rendering};
 
 type Result<T> = std::result::Result<T, EngineError>;
 
@@ -19,6 +19,56 @@ pub(crate) fn rendering(term: &Term) -> Result<Rendering> {
             _ => Err(unexpected(term)),
         },
         Term::Atom(name) if name == "crashed" => Err(EngineError::Crashed),
+        _ => Err(unexpected(term)),
+    }
+}
+
+/// `analysis(Sound, States, Truncated, Findings)`, `none` or `failed(Message)`.
+pub(crate) fn analysis(term: &Term) -> Result<std::result::Result<Option<Behaviour>, String>> {
+    match term {
+        Term::Atom(name) if name == "none" => Ok(Ok(None)),
+        Term::Compound(name, args) => match (name.as_str(), args.as_slice()) {
+            ("analysis", [sound, Term::Integer(states), truncated, findings]) => {
+                Ok(Ok(Some(Behaviour {
+                    sound: boolean(sound)?,
+                    states: states.to_string().parse().map_err(|_| unexpected(term))?,
+                    truncated: boolean(truncated)?,
+                    findings: list(findings, finding)?,
+                })))
+            }
+            ("failed", [message]) => Ok(Err(text(message)?)),
+            _ => Err(unexpected(term)),
+        },
+        _ => Err(unexpected(term)),
+    }
+}
+
+fn finding(term: &Term) -> Result<Finding> {
+    match term {
+        Term::Atom(name) => match name.as_str() {
+            "no_proper_end" => Ok(Finding::NoProperEnd),
+            "cannot_complete" => Ok(Finding::CannotComplete),
+            _ => Err(unexpected(term)),
+        },
+        Term::Compound(name, args) => match (name.as_str(), args.as_slice()) {
+            ("deadlock", [waiting]) => Ok(Finding::Deadlock {
+                waiting: list(waiting, text)?,
+            }),
+            ("dead_activity", [id]) => Ok(Finding::DeadActivity {
+                activity: text(id)?,
+            }),
+            ("unbounded", [id]) => Ok(Finding::Unbounded { element: text(id)? }),
+            ("multiple_tokens", [id]) => Ok(Finding::MultipleTokens { flow: text(id)? }),
+            _ => Err(unexpected(term)),
+        },
+        _ => Err(unexpected(term)),
+    }
+}
+
+fn boolean(term: &Term) -> Result<bool> {
+    match term {
+        Term::Atom(name) if name == "true" => Ok(true),
+        Term::Atom(name) if name == "false" => Ok(false),
         _ => Err(unexpected(term)),
     }
 }

@@ -48,6 +48,9 @@ extern "C" {
     #[wasm_bindgen(method, catch, js_name = addMarker)]
     fn add_marker(this: &Canvas, element: &str, marker: &str) -> Result<(), JsValue>;
 
+    #[wasm_bindgen(method, catch, js_name = removeMarker)]
+    fn remove_marker(this: &Canvas, element: &str, marker: &str) -> Result<(), JsValue>;
+
     /// diagram-js' `zoomScroll` service.
     #[derive(Debug, Clone)]
     type ZoomScroll;
@@ -99,11 +102,26 @@ impl Viewer {
             Some(viewbox) => canvas.set_viewbox(&viewbox),
             None => canvas.zoom_to("fit-viewport"),
         }
-        for id in flagged {
+        self.mark(flagged, marker);
+        Ok(())
+    }
+
+    /// Adds the CSS class `marker` to the elements `ids` of the diagram shown.
+    /// Unknown ids are ignored.
+    pub fn mark(&self, ids: &[String], marker: &str) {
+        let canvas = self.canvas();
+        for id in ids {
             // bpmn-js throws for ids it does not know, e.g. dangling flow ends.
             let _ = canvas.add_marker(id, marker);
         }
-        Ok(())
+    }
+
+    /// Removes the CSS class `marker` from the elements `ids`.
+    pub fn unmark(&self, ids: &[String], marker: &str) {
+        let canvas = self.canvas();
+        for id in ids {
+            let _ = canvas.remove_marker(id, marker);
+        }
     }
 
     /// Calls `handler` with the id of every double-clicked element, a label

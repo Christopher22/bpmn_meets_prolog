@@ -1,10 +1,10 @@
 //! The panel below the editor: syntax, Prolog status and findings.
 
-use bpmn_engine::{Outcome, Rendering};
+use bpmn_engine::{Behaviour, Outcome, Rendering};
 use leptos::prelude::*;
 
 use super::editor::reveal;
-use crate::app::{AppState, EngineState, LastRender, Notice, TIMEOUT_MS};
+use crate::app::{Analysis, AppState, EngineState, LastRender, Notice, TIMEOUT_MS};
 
 #[component]
 pub(crate) fn Status() -> impl IntoView {
@@ -111,7 +111,10 @@ fn Findings() -> impl IntoView {
     let state = expect_context::<AppState>();
     move || {
         state.last.with(|last| {
-            let Some(LastRender { result, .. }) = last else {
+            let Some(LastRender {
+                result, analysis, ..
+            }) = last
+            else {
                 return ().into_any();
             };
             let rendering = match result {
@@ -127,6 +130,7 @@ fn Findings() -> impl IntoView {
                 output,
             } = rendering;
 
+            let rendered = matches!(outcome, Outcome::Rendered { .. });
             let outcome = match outcome {
                 Outcome::Rendered { problems, .. } if problems.is_empty() => {
                     view! { <p class="line ok">"✓ bpmn_check/2 found no problems"</p> }.into_any()
@@ -177,9 +181,77 @@ fn Findings() -> impl IntoView {
                 }
             });
 
-            view! { {outcome} {diagnostics} {output} }.into_any()
+            let behaviour = rendered.then(|| behaviour(analysis));
+
+            view! { {outcome} {behaviour} {diagnostics} {output} }.into_any()
         })
     }
+}
+
+/// The result of the behavioural analysis of a rendered model.
+fn behaviour(analysis: &Analysis) -> AnyView {
+    match analysis {
+        Analysis::Running => {
+            view! { <p class="line muted behaviour">"⏳ Checking how the model behaves…"</p> }
+                .into_any()
+        }
+        Analysis::Interrupted => view! {
+            <p class="line warn behaviour">"The behaviour was not checked: Prolog was restarted."</p>
+        }
+        .into_any(),
+        Analysis::Done { result: Err(message), .. } => view! {
+            <p class="line error behaviour">"Behaviour check failed: " {message.clone()}</p>
+        }
+        .into_any(),
+        Analysis::Done { result: Ok(None), .. } => ().into_any(),
+        Analysis::Done {
+            result: Ok(Some(behaviour)),
+            millis: ms,
+        } => findings(behaviour, *ms),
+    }
+}
+
+fn findings(behaviour: &Behaviour, ms: f64) -> AnyView {
+    let checked = format!("{} states checked in {}", behaviour.states, millis(ms));
+    let (class, headline) = if behaviour.truncated {
+        (
+            "line warn behaviour",
+            format!(
+                "⚠ Soundness undecided: the model has more states than the analysis explores \
+                 ({checked})"
+            ),
+        )
+    } else if behaviour.sound {
+        (
+            "line ok behaviour",
+            format!("✓ Sound: every run can end properly ({checked})"),
+        )
+    } else {
+        ("line warn behaviour", format!("✗ Not sound ({checked}):"))
+    };
+    let list = |items: Vec<String>| {
+        (!items.is_empty()).then(|| {
+            view! {
+                <ul class="findings behaviour">
+                    {items.into_iter().map(|item| view! { <li>{item}</li> }).collect_view()}
+                </ul>
+            }
+        })
+    };
+    let errors = list(behaviour.errors().map(ToString::to_string).collect());
+    let warnings: Vec<_> = behaviour.warnings().map(ToString::to_string).collect();
+    let warnings = (!warnings.is_empty()).then(|| {
+        view! {
+            <p class="line warn behaviour">"Worth a look:"</p>
+            {list(warnings)}
+        }
+    });
+    view! {
+        <p class=class>{headline}</p>
+        {errors}
+        {warnings}
+    }
+    .into_any()
 }
 
 fn millis(ms: f64) -> String {

@@ -1,6 +1,6 @@
 //! The page: shared state, the edit → check → render pipeline and layout.
 
-use bpmn_engine::{Outcome, Rendering};
+use bpmn_engine::{Behaviour, Outcome, Rendering};
 use gloo_timers::callback::Timeout;
 use leptos::html;
 use leptos::prelude::*;
@@ -38,6 +38,20 @@ pub(crate) enum Notice {
     Unavailable(String),
 }
 
+/// The behavioural analysis that follows a render.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Analysis {
+    /// The worker is still analysing.
+    Running,
+    /// The analysis finished: `None` if there was no model to analyse.
+    Done {
+        result: Result<Option<Behaviour>, String>,
+        millis: f64,
+    },
+    /// The worker was restarted before the analysis finished.
+    Interrupted,
+}
+
 /// The most recent answer from the worker.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct LastRender {
@@ -45,6 +59,7 @@ pub(crate) struct LastRender {
     pub(crate) program: String,
     pub(crate) result: Result<Rendering, String>,
     pub(crate) millis: f64,
+    pub(crate) analysis: Analysis,
 }
 
 impl LastRender {
@@ -74,6 +89,17 @@ pub(crate) struct AppState {
     pub(crate) fit_diagram: StoredValue<bool>,
     /// Set by the diagram: the element id the editor should offer to rename.
     pub(crate) rename_request: RwSignal<Option<String>>,
+}
+
+/// Completes a running analysis of the last render.
+fn set_analysis(state: AppState, analysis: Analysis) {
+    state.last.update(|last| {
+        if let Some(last) = last
+            && last.analysis == Analysis::Running
+        {
+            last.analysis = analysis;
+        }
+    });
 }
 
 /// The whole page: a title above the editor (left) and the diagram (right).
@@ -106,10 +132,20 @@ pub fn App() -> impl IntoView {
                 program,
                 result,
                 millis,
+                analysis: Analysis::Running,
             }));
         }
-        Event::TimedOut => state.notice.set(Some(Notice::TimedOut)),
-        Event::Crashed(message) => state.notice.set(Some(Notice::Crashed(message))),
+        Event::Analysed { result, millis } => {
+            set_analysis(state, Analysis::Done { result, millis });
+        }
+        Event::TimedOut => {
+            state.notice.set(Some(Notice::TimedOut));
+            set_analysis(state, Analysis::Interrupted);
+        }
+        Event::Crashed(message) => {
+            state.notice.set(Some(Notice::Crashed(message)));
+            set_analysis(state, Analysis::Interrupted);
+        }
         Event::Unavailable(message) => {
             state.engine.set(EngineState::Unavailable);
             state.notice.set(Some(Notice::Unavailable(message)));

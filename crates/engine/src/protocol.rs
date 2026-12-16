@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::Rendering;
+use crate::{Behaviour, Rendering};
 
 /// Host → engine thread: render this program.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,6 +25,18 @@ pub enum Response {
         id: u64,
         /// The rendering, or why the engine could not produce one.
         result: Result<Rendering, String>,
+        /// Time spent in Prolog, in milliseconds.
+        millis: f64,
+    },
+    /// The behavioural analysis of the model just rendered for the request
+    /// with the same `id`. It always follows [`Response::Rendered`] and
+    /// completes the request.
+    Analysed {
+        /// The request's id.
+        id: u64,
+        /// The analysis, `None` if there was no model to analyse, or why the
+        /// engine could not produce one.
+        result: Result<Option<Behaviour>, String>,
         /// Time spent in Prolog, in milliseconds.
         millis: f64,
     },
@@ -68,6 +80,20 @@ mod tests {
                 output: "hi\n".to_owned(),
             }),
             millis: 1.5,
+        };
+        assert_eq!(Response::from_json(&response.to_json()).unwrap(), response);
+
+        let response = Response::Analysed {
+            id: 7,
+            result: Ok(Some(Behaviour {
+                sound: false,
+                states: 12,
+                truncated: false,
+                findings: vec![crate::Finding::Deadlock {
+                    waiting: vec!["join".to_owned()],
+                }],
+            })),
+            millis: 0.5,
         };
         assert_eq!(Response::from_json(&response.to_json()).unwrap(), response);
 

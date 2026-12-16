@@ -26,6 +26,15 @@ every edit:
    current viewport, and elements with problems are outlined in red. The
    buttons at the top right of the diagram zoom in and out and fit it to the
    pane.
+4. **Behaviour** (same worker, right after the diagram): `bpmn_soundness/3`
+   plays the token game on the model, with conditions resolved every possible
+   way, and reports whether it is sound: every run can end without leaving
+   tokens behind and every activity can run. Deadlocks, loops without exit,
+   dead activities and tokens that pile up are listed, and the elements
+   involved are outlined in dashed amber; a flow that can carry two tokens at
+   once (a possible lack of synchronisation) is shown as a warning. The
+   analysis explores at most 2000 states; for larger models it says the
+   result is undecided and only reports what it is sure about.
 
 The buttons in the header open a Prolog program and save the current one as
 Prolog (`.pl`) or BPMN 2.0 XML (`.bpmn`). Saving as BPMN is available once the

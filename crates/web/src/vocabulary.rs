@@ -68,6 +68,7 @@ pub(crate) const ENTRIES: &[Entry] = &[
     element("task", "task(Id, \"Name\")", "task"),
     element("task", "task(Id, \"Name\", user)", "task"),
     element("subprocess", "subprocess(Id, \"Name\", [])", "sub-process"),
+    element("adhoc", "adhoc(Id, \"Name\", [])", "ad-hoc sub-process"),
     element("call", "call(Id, \"Name\", Called)", "call activity"),
     element("xor", "xor(Id, \"Name\")", "exclusive gateway"),
     element("and", "and(Id)", "parallel gateway"),
@@ -96,6 +97,8 @@ pub(crate) const ENTRIES: &[Entry] = &[
     value("receive", "receive", "task kind"),
     value("manual", "manual", "task kind"),
     value("business_rule", "business_rule", "task kind"),
+    value("ordering", "ordering(sequential)", "ad-hoc option"),
+    value("completion", "completion(all)", "ad-hoc option"),
     value("default", "default", "flow label"),
     value("when", "when(\"label\", \"${condition}\")", "flow label"),
 ];

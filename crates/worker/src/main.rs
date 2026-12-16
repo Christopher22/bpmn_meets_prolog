@@ -2,7 +2,10 @@
 //!
 //! Runs as a module Web Worker: Scryer ships an inline JS snippet, which only
 //! the `web` target of wasm-bindgen can load. Building the engine happens once
-//! at start-up, after which the worker posts [`Response::Ready`].
+//! at start-up, after which the worker posts [`Response::Ready`]. Every request
+//! is answered twice: first with the diagram ([`Response::Rendered`]), then
+//! with the behavioural analysis ([`Response::Analysed`]), so the page can
+//! show the diagram while the analysis runs.
 
 use bpmn_engine::Engine;
 use bpmn_engine::protocol::{Request, Response};
@@ -22,11 +25,14 @@ fn main() {
         let Some(json) = event.data().as_string() else {
             return;
         };
-        let response = match Request::from_json(&json) {
-            Ok(request) => render(&mut engine, &request),
+        let request = match Request::from_json(&json) {
+            Ok(request) => request,
             Err(error) => panic!("malformed request from the page: {error}"),
         };
-        post(&reply_to, &response);
+        let rendered = render(&mut engine, &request);
+        let analyse = matches!(&rendered, Response::Rendered { result: Ok(_), .. });
+        post(&reply_to, &rendered);
+        post(&reply_to, &analysis(&mut engine, request.id, analyse));
     });
     scope.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
     // The handler lives as long as the worker.
@@ -45,6 +51,22 @@ fn render(engine: &mut Engine, request: &Request) -> Response {
     };
     Response::Rendered {
         id: request.id,
+        result,
+        millis: Date::now() - started,
+    }
+}
+
+fn analysis(engine: &mut Engine, id: u64, analyse: bool) -> Response {
+    let started = Date::now();
+    let result = if analyse {
+        engine
+            .analyse()
+            .unwrap_or_else(|error| Err(error.to_string()))
+    } else {
+        Ok(None)
+    };
+    Response::Analysed {
+        id,
         result,
         millis: Date::now() - started,
     }
